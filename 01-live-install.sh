@@ -12,8 +12,16 @@ setup-keymap de de-nodeadkeys
 setup-interfaces -a
 rc-service networking start
 
-echo ">>> Partitionierungs-Tools laden..."
-apk add parted btrfs-progs dosfstools lsblk
+echo ">>> Warte auf Netzwerkverbindung..."
+for i in 1 2 3 4 5; do
+  if ping -c 1 -W 2 dl-cdn.alpinelinux.org >/dev/null 2>&1; then
+    break
+  fi
+  sleep 2
+done
+
+echo ">>> Partitionierungs- und Bootloader-Tools laden..."
+apk add parted btrfs-progs dosfstools lsblk efibootmgr grub-efi
 
 echo ""
 echo "=== Verfügbare Laufwerke ==="
@@ -21,14 +29,12 @@ lsblk -d -o NAME,SIZE,TRAN,MODEL | grep -v "^loop"
 echo "============================"
 echo ""
 
-# Automatischen Vorschlag für interne SSD (> 500 GB, kein USB) ermitteln
 SUGGESTED_DISK=$(lsblk -d -b -n -o NAME,SIZE,TRAN | awk '$2 > 500000000000 && $3 != "usb" {print "/dev/"$1; exit}')
 
 printf "Ziel-Laufwerk eingeben [%s]: " "${SUGGESTED_DISK:-/dev/nvme0n1}"
 read -r INPUT_DISK
 DISK="${INPUT_DISK:-${SUGGESTED_DISK:-/dev/nvme0n1}}"
 
-# Falls nur 'sda' oder 'nvme0n1' ohne '/dev/' eingegeben wird, ergänzen
 case "$DISK" in
   /dev/*) ;;
   *)      DISK="/dev/${DISK}" ;;
@@ -48,7 +54,9 @@ if [ "$CONFIRM" != "JA" ]; then
   exit 1
 fi
 
-# Partitions-Suffix bestimmen (p1 bei nvme, 1 bei sda)
+# Sicherheitshalber alte Mounts lösen
+umount -R /mnt 2>/dev/null || true
+
 case "$DISK" in
   *nvme*) PART_PREFIX="${DISK}p" ;;
   *)      PART_PREFIX="${DISK}" ;;
@@ -60,6 +68,9 @@ parted -s "$DISK" mkpart primary fat32 1MiB 1025MiB
 parted -s "$DISK" set 1 esp on
 parted -s "$DISK" mkpart primary btrfs 1025MiB 134145MiB
 parted -s "$DISK" mkpart primary btrfs 134145MiB 100%
+
+# Kernel über neue Partitionstabelle informieren
+partprobe "$DISK" 2>/dev/null || sleep 2
 
 mkfs.fat -F32 -n EFI "${PART_PREFIX}1"
 mkfs.btrfs -f -L alpine-root "${PART_PREFIX}2"
@@ -93,14 +104,22 @@ EOF
 
 setup-alpine -f /tmp/answerfile
 
-echo ">>> Basissystem nach /mnt schreiben..."
-setup-disk -m sys /mnt
+echo ">>> Basissystem mit GRUB-UEFI nach /mnt schreiben..."
+BOOTLOADER=grub setup-disk -m sys /mnt
 
 # Btrfs-Mountoptionen in /mnt/etc/fstab sicherstellen
 sed -i 's/\(btrfs[[:space:]]*\)defaults/\1compress=zstd,noatime/g' /mnt/etc/fstab
 
-# Post-Install-Skript in das neue System kopieren
+# Post-Install-Skript laden und auf Nicht-Leere prüfen
+echo ">>> Lade 02-post-install.sh herunter..."
 wget -O /mnt/root/02-post-install.sh "${REPO_RAW_URL}/02-post-install.sh"
+if [ ! -s /mnt/root/02-post-install.sh ]; then
+  echo "FEHLER: 02-post-install.sh konnte nicht geladen werden!"
+  exit 1
+fi
 chmod +x /mnt/root/02-post-install.sh
 
-echo ">>> Fertig! Bitte USB-Stick entfernen und 'reboot' ausführen."
+echo ">>> Dateisysteme aushängen..."
+umount -R /mnt
+
+echo ">>> Installation abgeschlossen! Bitte USB-Stick entfernen und 'reboot' ausführen."
